@@ -26,6 +26,16 @@
       <label>Пароль <input id="password" type="password" autocomplete="current-password" minlength="8" maxlength="32" required></label>
       <button type="submit">Войти</button>
     </form>
+    <details id="registration">
+      <summary>Создать аккаунт</summary>
+      <form id="register">
+        <label>Имя пользователя <input id="register-username" autocomplete="username" maxlength="30" required></label>
+        <p class="muted">Латинские буквы, цифры, точка, дефис и подчёркивание.</p>
+        <label>Пароль <input id="register-password" type="password" autocomplete="new-password" minlength="8" maxlength="32" required></label>
+        <label>Повторите пароль <input id="register-confirmation" type="password" autocomplete="new-password" minlength="8" maxlength="32" required></label>
+        <button type="submit">Зарегистрироваться</button>
+      </form>
+    </details>
   </section>
 
   <div id="workspace" hidden>

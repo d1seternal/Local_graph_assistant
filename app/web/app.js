@@ -8,6 +8,7 @@ let busy = false;
 let offset = 0;
 let hasNext = false;
 let documents = [];
+let manageableCollections = new Set();
 let activeCollection = "";
 
 class ApiError extends Error {
@@ -84,6 +85,7 @@ function resetSession() {
   activeCollection = "";
   offset = 0;
   hasNext = false;
+  manageableCollections.clear();
   $("identity").textContent = "";
   $("collections").replaceChildren();
   $("workspace").hidden = true;
@@ -122,7 +124,23 @@ function renderDocuments() {
     button.className = "secondary";
     button.textContent = item.status === "ready" ? "Переиндексировать" : "Индексировать";
     button.addEventListener("click", () => run(() => index(item.id)));
-    entry.append(name, label, button);
+    const actions = document.createElement("div");
+    actions.className = "row";
+    actions.append(button);
+    if (manageableCollections.has(activeCollection)) {
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "danger";
+      remove.textContent = "Удалить";
+      remove.setAttribute("aria-label", `Удалить документ ${item.original_name}`);
+      remove.addEventListener("click", () => {
+        if (window.confirm(`Удалить «${item.original_name}» и его индекс?`)) {
+          run(() => removeDocument(item.id));
+        }
+      });
+      actions.append(remove);
+    }
+    entry.append(name, label, actions);
     $("documents").append(entry);
   }
   syncControls();
@@ -134,6 +152,15 @@ async function loadDocuments(newOffset = 0) {
   hasNext = rows.length > pageSize;
   documents = rows.slice(0, pageSize);
   renderDocuments();
+}
+
+async function removeDocument(id) {
+  const result = await api(`${collectionUrl()}/documents/${encodeURIComponent(id)}`, {method: "DELETE"});
+  clearResult();
+  await loadDocuments(offset);
+  if (!documents.length && offset > 0) await loadDocuments(offset - pageSize);
+  if (result.file_removed) status("Документ и его индекс удалены.");
+  else status("Документ удалён из коллекции, но его копию не удалось удалить с диска.", "error");
 }
 
 async function index(id) {
@@ -174,6 +201,9 @@ $("login").addEventListener("submit", event => {
     token = session.access_token;
     const [user, collections] = await Promise.all([api("/auth/me"), api("/collections")]);
     $("identity").textContent = user.username;
+    manageableCollections = new Set(
+      collections.filter(item => item.can_manage_documents).map(item => item.id)
+    );
     $("collections").replaceChildren(...collections.map(item => {
       const option = document.createElement("option");
       option.value = item.id;
@@ -186,6 +216,25 @@ $("login").addEventListener("submit", event => {
     $("collection-workspace").hidden = !activeCollection;
     if (activeCollection) await loadDocuments();
     else status("У вашей учётной записи пока нет доступных коллекций.");
+  });
+});
+
+$("register").addEventListener("submit", event => {
+  event.preventDefault();
+  run(async () => {
+    const username = $("register-username").value.trim();
+    const password = $("register-password").value;
+    try {
+      if (password !== $("register-confirmation").value) throw new Error("Пароли не совпадают.");
+      await api("/auth/register", {method: "POST", json: {username, password}});
+    } finally {
+      $("register-password").value = "";
+      $("register-confirmation").value = "";
+    }
+    $("register").reset();
+    $("registration").open = false;
+    $("username").value = username;
+    status("Аккаунт и личная коллекция созданы. Введите пароль для входа.");
   });
 });
 
@@ -238,7 +287,8 @@ $("ask").addEventListener("submit", event => {
     status("Ищу фрагменты и готовлю ответ…");
     const result = await api(`${collectionUrl()}/ask`, {method: "POST", json: {question, top_k: 3}});
     $("answer").textContent = result.answer;
-    for (const source of result.sources) {
+    const citations = result.citations ?? [];
+    for (const source of citations) {
       const entry = document.createElement("li");
       const title = document.createElement("strong");
       title.textContent = `[${source.citation_id}] ${source.document_name} — ${locationText(source)}`;
@@ -248,7 +298,7 @@ $("ask").addEventListener("submit", event => {
       entry.append(title, excerpt);
       $("sources").append(entry);
     }
-    if (!result.sources.length) $("sources").append(Object.assign(document.createElement("li"), {textContent: "Источников нет."}));
+    if (!citations.length) $("sources").append(Object.assign(document.createElement("li"), {textContent: "Источников нет."}));
     $("usage").textContent = result.usage?.total_tokens == null ? "" : `Токенов всего: ${result.usage.total_tokens}`;
     $("result").hidden = false;
     status();

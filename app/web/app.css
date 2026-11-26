@@ -32,4 +32,9 @@ li button { margin-top: .4rem; }
 .muted { color: #48645a; font-size: .9rem; }
 .preserve { white-space: pre-wrap; overflow-wrap: anywhere; }
 #pagination { margin-top: 1rem; }
+#registration { margin-top: 1rem; }
+#registration summary { color: #155d4c; cursor: pointer; font-weight: 600; }
+#registration form { margin-top: .8rem; }
+#registration form p { margin: -.4rem 0 0; }
+button.danger { color: #8e2e29; border-color: #a53932; background: #fff3f1; }
 @media (max-width: 42rem) { main { margin: 1.5rem auto; } .grid { grid-template-columns: 1fr; } }
