@@ -15,7 +15,9 @@ def list_collections(user: dict = Depends(current_user)):
             "SELECT id, name, kind FROM collections ORDER BY name, id"
         ).fetchall()
         return [
-            dict(row)
+            {**dict(row), "can_manage_documents": can_access_collection(
+                connection, user["id"], row["id"], "manage",
+            )}
             for row in rows
             if can_access_collection(connection, user["id"], row["id"], "read")
         ]

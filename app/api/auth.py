@@ -1,11 +1,13 @@
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
+import sqlite3
 
 from app.core.auth import (
     login as create_session,
     logout as delete_session,
     resolve_session,
+    create_user
 )
 
 
@@ -62,6 +64,18 @@ def login(payload: LoginRequest):
         )
 
     return session
+
+
+@router.post("/register", status_code=201)
+def register(payload: LoginRequest):
+    try:
+        return create_user(payload.username, payload.password.get_secret_value(), role="user")
+    except ValueError as error:
+        raise HTTPException(422, detail=str(error)) from error
+    except sqlite3.IntegrityError as error:
+        if error.sqlite_errorcode != sqlite3.SQLITE_CONSTRAINT_UNIQUE:
+            raise
+        raise HTTPException(409, detail="Это имя пользователя уже занято.") from error
 
 
 @router.get("/me")

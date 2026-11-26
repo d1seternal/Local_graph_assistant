@@ -8,11 +8,15 @@ from fastapi import (
 )
 
 from app.api.auth import current_user
+from app.services import indexing
 from app.services.documents import (
     DocumentError,
     require_collection_access,
     save_document,
+    delete_document
 )
+from app.services import indexing
+
 from app.storage.database import database
 
 
@@ -62,6 +66,22 @@ def upload_document(
 
     finally:
         file.file.close()
+
+
+@router.delete("/{document_id}")
+def remove_document(
+    collection_id: str,
+    document_id: str,
+    user: dict = Depends(current_user),
+):
+    if not indexing.INDEX_LOCK.acquire(blocking=False):
+        raise HTTPException(503, detail="Исполнитель занят. Повторите удаление позже.")
+    try:
+        return delete_document(user, collection_id, document_id)
+    except DocumentError as error:
+        raise document_http_error(error) from error
+    finally:
+        indexing.INDEX_LOCK.release()
 
 
 @router.get("")
