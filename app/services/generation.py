@@ -1,4 +1,5 @@
 import json
+import re
 import socket
 from http.client import HTTPException
 from urllib.error import HTTPError, URLError
@@ -22,6 +23,9 @@ MAX_RESPONSE_BYTES = generation_config["max_response_bytes"]
 
 MAX_PROMPT_BYTES = context_config["max_prompt_bytes"]
 MIN_EXCERPT_BYTES = context_config["min_excerpt_bytes"]
+
+NO_ANSWER = "В документе нет ответа на этот вопрос."
+_INLINE_CITATION = re.compile(r"\[\s*[0-9]+(?:\s*,\s*[0-9]+)*\s*\]")
 
 SYSTEM_MESSAGE = (
     PROJECT_ROOT / generation_config["system_prompt_path"]
@@ -56,6 +60,63 @@ def _build_messages(question: str, matches: list[dict]) -> tuple[list[dict], lis
     messages = [{"role": "system", "content": SYSTEM_MESSAGE},
                 {"role": "user", "content": header + "".join(parts)}]
     return messages, sources
+
+
+def _answer_format(sources: list[dict]) -> dict:
+    return {
+        "type": "object",
+        "properties": {
+            "status": {
+                "type": "string",
+                "enum": ["answered", "insufficient_evidence"],
+            },
+            "answer": {"type": "string"},
+            "citation_ids": {
+                "type": "array",
+                "items": {
+                    "type": "integer",
+                    "enum": [source["citation_id"] for source in sources],
+                },
+            },
+        },
+        "required": ["status", "answer", "citation_ids"],
+        "additionalProperties": False,
+    }
+
+
+def _parse_answer(content: str, sources: list[dict]) -> tuple[str, str, list[dict]]:
+    try:
+        result = json.loads(content)
+    except ValueError:
+        raise DocumentError(502, "Модель не вернула JSON ответа.") from None
+
+    if not isinstance(result, dict) or set(result) != {
+        "status", "answer", "citation_ids"
+    }:
+        raise DocumentError(502, "Модель вернула ответ неверного формата.")
+
+    status = result["status"]
+    answer = result["answer"]
+    ids = result["citation_ids"]
+
+
+    if not isinstance(answer, str) or not isinstance(ids, list):
+        raise DocumentError(502, "Некорректный текст или список ссылок в ответе модели.")
+    if status == "insufficient_evidence":
+        return status, NO_ANSWER, []
+    if status != "answered":
+        raise DocumentError(502, "Модель вернула неизвестный статус ответа.")
+
+    available = {source["citation_id"]: source for source in sources}
+    if not ids or any(type(i) is not int or i not in available for i in ids):
+        raise DocumentError(502, "Модель не указала допустимые ссылки на фрагменты.")
+
+    answer = _INLINE_CITATION.sub("", answer)
+    answer = re.sub(r"[ \t]+([.,;:!?])", r"\1", answer).strip()
+    if not any(character.isalnum() for character in answer):
+        raise DocumentError(502, "Модель вернула ссылки без текста ответа.")
+
+    return status, answer, [available[i] for i in dict.fromkeys(ids)]
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -142,6 +203,7 @@ def generate_answer(question: str, matches: list[dict], *, deadline=None) -> dic
     deadline.check()
     result = _post_ollama({
         "model": MODEL, "messages": messages,
+        "format": _answer_format(sources),
         "stream": generation_config["stream"], "keep_alive": generation_config["keep_alive"],
         "options": {"num_ctx": NUM_CTX, "num_predict": NUM_PREDICT,
                     "temperature": generation_config["temperature"]},
@@ -150,14 +212,19 @@ def generate_answer(question: str, matches: list[dict], *, deadline=None) -> dic
     message = result.get("message")
     if result.get("done") is not True or not isinstance(message, dict):
         raise DocumentError(502, "Ollama не завершила формирование ответа.")
-    answer = message.get("content")
-    if not isinstance(answer, str) or not answer.strip() or message.get("tool_calls"):
+    
+    content = message.get("content")
+    if not isinstance(content, str) or not content.strip() or message.get("tool_calls"):
         raise DocumentError(502, "Ollama не вернула допустимый текстовый ответ.")
+
+    status, answer, citations = _parse_answer(content, sources)
+
     prompt_tokens = result.get("prompt_eval_count")
     completion_tokens = result.get("eval_count")
     total_tokens = (prompt_tokens + completion_tokens
                     if type(prompt_tokens) is int and type(completion_tokens) is int else None)
-    return {"answer": answer.strip(), "model": MODEL, "sources": sources,
+
+    return {"answer": answer, "answer_status": status, "model": MODEL, "sources": sources, "citations": citations,
             "finish_reason": result.get("done_reason", "unknown"),
             "answer_truncated": result.get("done_reason") == "length",
             "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
