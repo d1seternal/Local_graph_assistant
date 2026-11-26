@@ -256,3 +256,27 @@ def save_document(
             temporary_path.unlink(missing_ok=True)
 
     return result
+
+
+def delete_document(user: dict, collection_id: str, document_id: str) -> dict:
+    with database() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        require_collection_access(connection, user, collection_id, "manage")
+        row = connection.execute(
+            "SELECT storage_name FROM documents WHERE id = ? AND collection_id = ?",
+            (document_id, collection_id),
+        ).fetchone()
+        if row is None:
+            raise DocumentError(404, "Документ не найден в коллекции.")
+        storage_name = row["storage_name"]
+        if Path(storage_name).name != storage_name or Path(storage_name).suffix not in ALLOWED_SUFFIXES:
+            raise DocumentError(409, "Некорректный внутренний путь документа.")
+        connection.execute(
+            "DELETE FROM documents WHERE id = ? AND collection_id = ?", (document_id, collection_id),
+        )
+
+    try:
+        (DOCUMENT_DIRECTORY / storage_name).unlink(missing_ok=True)
+    except OSError:
+        return {"id": document_id, "file_removed": False}
+    return {"id": document_id, "file_removed": True}
