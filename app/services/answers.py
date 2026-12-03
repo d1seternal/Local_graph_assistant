@@ -7,7 +7,7 @@ from app.services.answer_graph import AnswerContext, run_answer_graph
 from app.services.documents import DocumentError
 
 
-def answer_collection(user: dict, collection_id: str, question: str, top_k: int = 3) -> dict:
+def answer_collection(user: dict, collection_id: str, question: str, top_k: int = 1) -> dict:
     started = time.monotonic()
     deadline = Deadline.after(load_config()["limits"]["request_deadline_seconds"])
     if not indexing.INDEX_LOCK.acquire(blocking=False):
@@ -18,6 +18,7 @@ def answer_collection(user: dict, collection_id: str, question: str, top_k: int 
         retrieval = state["retrieval"]
         return {"collection_id": collection_id, "question": retrieval["query"],
                 **state["reply"], "searched_chunks": retrieval["searched_chunks"],
+                "retrieval_top_k": retrieval["top_k"],
                 "duration_seconds": round(time.monotonic() - started, 3)}
     finally:
         indexing.INDEX_LOCK.release()

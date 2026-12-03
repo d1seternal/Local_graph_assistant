@@ -8,8 +8,12 @@ from langsmith import tracing_context
 from app.core.deadlines import Deadline, sqlite_budget
 from app.services import search
 from app.services.documents import DocumentError, require_collection_access
+from app.services.duration_comparison import is_duration_comparison
 from app.services.generation import generate_answer
 from app.storage.database import database
+
+
+DURATION_SEARCH_TOP_K = 3
 
 
 class AnswerState(TypedDict):
@@ -28,8 +32,12 @@ class AnswerContext:
 
 def _retrieve(state: AnswerState, runtime: Runtime[AnswerContext]) -> dict:
     context = runtime.context
+    question = state["question"]
+    top_k = state["top_k"]
+    if type(top_k) is int and 1 <= top_k < DURATION_SEARCH_TOP_K and is_duration_comparison(question):
+        top_k = DURATION_SEARCH_TOP_K
     retrieval = search.search_collection(
-        context.user, context.collection_id, state["question"], state["top_k"],
+        context.user, context.collection_id, question, top_k,
         deadline=context.deadline, _lock_held=True,
     )
     context.deadline.check()

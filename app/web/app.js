@@ -285,7 +285,7 @@ $("ask").addEventListener("submit", event => {
     if (!question) throw new Error("Введите вопрос.");
     clearResult();
     status("Ищу фрагменты и готовлю ответ…");
-    const result = await api(`${collectionUrl()}/ask`, {method: "POST", json: {question, top_k: 3}});
+    const result = await api(`${collectionUrl()}/ask`, {method: "POST", json: {question}});
     $("answer").textContent = result.answer;
     const citations = result.citations ?? [];
     for (const source of citations) {

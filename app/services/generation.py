@@ -6,6 +6,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, ProxyHandler, HTTPRedirectHandler, build_opener
 from app.core.config import PROJECT_ROOT, load_config
 from app.core.deadlines import Deadline
+from app.services.duration_comparison import calculate_comparison, fact_format, is_duration_comparison
 from app.services.process_worker import ProcessWorker
 
 from app.services.documents import DocumentError
@@ -23,29 +24,39 @@ MAX_RESPONSE_BYTES = generation_config["max_response_bytes"]
 
 MAX_PROMPT_BYTES = context_config["max_prompt_bytes"]
 MIN_EXCERPT_BYTES = context_config["min_excerpt_bytes"]
-
 NO_ANSWER = "В документе нет ответа на этот вопрос."
 _INLINE_CITATION = re.compile(r"\[\s*[0-9]+(?:\s*,\s*[0-9]+)*\s*\]")
 
 SYSTEM_MESSAGE = (
     PROJECT_ROOT / generation_config["system_prompt_path"]
 ).read_text(encoding="utf-8").strip()
+DURATION_FACTS_MESSAGE = (PROJECT_ROOT / "config/prompts/duration-facts.txt").read_text(encoding="utf-8").strip()
 
 
 def _fit_utf8(text: str, maximum: int) -> str:
     return text.encode("utf-8")[:maximum].decode("utf-8", errors="ignore")
 
 
-def _build_messages(question: str, matches: list[dict]) -> tuple[list[dict], list[dict]]:
+def _build_messages(
+    question: str, matches: list[dict], *, system_message: str | None = None, balanced: bool = False,
+) -> tuple[list[dict], list[dict]]:
+    system_message = SYSTEM_MESSAGE if system_message is None else system_message
     header = f"Вопрос:\n{question}\n\nФрагменты документа:\n"
-    remaining = MAX_PROMPT_BYTES - len((SYSTEM_MESSAGE + header).encode("utf-8"))
+    remaining = MAX_PROMPT_BYTES - len((system_message + header).encode("utf-8"))
     if remaining < MIN_EXCERPT_BYTES + 20:
         raise DocumentError(400, "Вопрос слишком длинный для текущего бюджета контекста.")
     parts = []
     sources = []
-    for match in matches:
+    if balanced:
+        matches = [m for m in matches if m["text"].strip()]
+        label_budget = len("\n[10]\n".encode("utf-8"))
+        matches = matches[:remaining // (MIN_EXCERPT_BYTES + label_budget)]
+    for position, match in enumerate(matches):
         label = f"\n[{len(sources) + 1}]\n"
         available = remaining - len(label.encode("utf-8"))
+        if balanced:
+            slots = len(matches) - position
+            available = min(available, (remaining - slots * label_budget) // slots)
         if available < MIN_EXCERPT_BYTES:
             break
         excerpt = _fit_utf8(match["text"], available)
@@ -57,7 +68,7 @@ def _build_messages(question: str, matches: list[dict]) -> tuple[list[dict], lis
                         "text": excerpt, "truncated": excerpt != match["text"]})
     if not sources:
         raise DocumentError(409, "Не найдено текстового контекста для генерации.")
-    messages = [{"role": "system", "content": SYSTEM_MESSAGE},
+    messages = [{"role": "system", "content": system_message},
                 {"role": "user", "content": header + "".join(parts)}]
     return messages, sources
 
@@ -66,17 +77,11 @@ def _answer_format(sources: list[dict]) -> dict:
     return {
         "type": "object",
         "properties": {
-            "status": {
-                "type": "string",
-                "enum": ["answered", "insufficient_evidence"],
-            },
+            "status": {"type": "string", "enum": ["answered", "insufficient_evidence"]},
             "answer": {"type": "string"},
             "citation_ids": {
                 "type": "array",
-                "items": {
-                    "type": "integer",
-                    "enum": [source["citation_id"] for source in sources],
-                },
+                "items": {"type": "integer", "enum": [source["citation_id"] for source in sources]},
             },
         },
         "required": ["status", "answer", "citation_ids"],
@@ -89,17 +94,11 @@ def _parse_answer(content: str, sources: list[dict]) -> tuple[str, str, list[dic
         result = json.loads(content)
     except ValueError:
         raise DocumentError(502, "Модель не вернула JSON ответа.") from None
-
-    if not isinstance(result, dict) or set(result) != {
-        "status", "answer", "citation_ids"
-    }:
+    if not isinstance(result, dict) or set(result) != {"status", "answer", "citation_ids"}:
         raise DocumentError(502, "Модель вернула ответ неверного формата.")
-
     status = result["status"]
     answer = result["answer"]
     ids = result["citation_ids"]
-
-
     if not isinstance(answer, str) or not isinstance(ids, list):
         raise DocumentError(502, "Некорректный текст или список ссылок в ответе модели.")
     if status == "insufficient_evidence":
@@ -108,21 +107,20 @@ def _parse_answer(content: str, sources: list[dict]) -> tuple[str, str, list[dic
         raise DocumentError(502, "Модель вернула неизвестный статус ответа.")
 
     available = {source["citation_id"]: source for source in sources}
-    if not ids or any(type(i) is not int or i not in available for i in ids):
+    if not ids or any(type(citation_id) is not int or citation_id not in available for citation_id in ids):
         raise DocumentError(502, "Модель не указала допустимые ссылки на фрагменты.")
-
     answer = _INLINE_CITATION.sub("", answer)
     answer = re.sub(r"[ \t]+([.,;:!?])", r"\1", answer).strip()
     if not any(character.isalnum() for character in answer):
         raise DocumentError(502, "Модель вернула ссылки без текста ответа.")
-
-    return status, answer, [available[i] for i in dict.fromkeys(ids)]
+    return status, answer, [available[citation_id] for citation_id in dict.fromkeys(ids)]
 
 
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
-    
+
+
 def _post_ollama_direct(payload: dict, options: dict, deadline) -> dict:
     request = Request(options["url"], data=json.dumps(payload).encode("utf-8"),
                       headers={"Content-Type": "application/json"}, method="POST")
@@ -169,11 +167,13 @@ _OLLAMA_UNCERTAIN = False
 
 
 def generation_state() -> dict:
+    """Состояние клиента; не выдаём его за измерение активности сервера Ollama."""
     return {"server_state": "unconfirmed_after_timeout" if _OLLAMA_UNCERTAIN else "available_for_request",
             "client": HTTP_WORKER.state()}
 
 
 def acknowledge_ollama_stopped(*, confirmed_stopped: bool = False) -> None:
+    """Локальная операция оператора после остановки/перезапуска Ollama; не HTTP API."""
     if not confirmed_stopped:
         raise ValueError("Сначала подтвердите завершение генерации на сервере Ollama.")
     global _OLLAMA_UNCERTAIN
@@ -199,11 +199,16 @@ def _post_ollama(payload: dict, *, deadline=None) -> dict:
 def generate_answer(question: str, matches: list[dict], *, deadline=None) -> dict:
     deadline = deadline or Deadline.after(config["limits"]["request_deadline_seconds"])
     deadline.check()
-    messages, sources = _build_messages(question, matches)
+    duration_comparison = is_duration_comparison(question)
+    messages, sources = _build_messages(
+        question, matches,
+        system_message=DURATION_FACTS_MESSAGE if duration_comparison else None,
+        balanced=duration_comparison,
+    )
     deadline.check()
     result = _post_ollama({
         "model": MODEL, "messages": messages,
-        "format": _answer_format(sources),
+        "format": fact_format(sources) if duration_comparison else _answer_format(sources),
         "stream": generation_config["stream"], "keep_alive": generation_config["keep_alive"],
         "options": {"num_ctx": NUM_CTX, "num_predict": NUM_PREDICT,
                     "temperature": generation_config["temperature"]},
@@ -212,19 +217,33 @@ def generate_answer(question: str, matches: list[dict], *, deadline=None) -> dic
     message = result.get("message")
     if result.get("done") is not True or not isinstance(message, dict):
         raise DocumentError(502, "Ollama не завершила формирование ответа.")
-    
     content = message.get("content")
     if not isinstance(content, str) or not content.strip() or message.get("tool_calls"):
         raise DocumentError(502, "Ollama не вернула допустимый текстовый ответ.")
-
-    status, answer, citations = _parse_answer(content, sources)
-
+    if duration_comparison:
+        if result.get("done_reason") == "length":
+            raise DocumentError(502, "Модель не завершила извлечение сроков.")
+        try:
+            calculated = calculate_comparison(content, question, sources)
+        except ValueError:
+            raise DocumentError(502, "Модель вернула неверный формат извлечения сроков.") from None
+        if calculated is None:
+            status = "insufficient_evidence"
+            answer = "В переданных фрагментах не удалось подтвердить два сопоставимых срока."
+            citations = []
+        else:
+            status = "answered"
+            answer, citations = calculated
+    else:
+        status, answer, citations = _parse_answer(content, sources)
+    deadline.check()
     prompt_tokens = result.get("prompt_eval_count")
     completion_tokens = result.get("eval_count")
     total_tokens = (prompt_tokens + completion_tokens
                     if type(prompt_tokens) is int and type(completion_tokens) is int else None)
-
-    return {"answer": answer, "answer_status": status, "model": MODEL, "sources": sources, "citations": citations,
+    return {"answer": answer, "answer_status": status, "model": MODEL,
+            **({"answer_method": "duration_comparison"} if duration_comparison else {}),
+            "sources": sources, "citations": citations,
             "finish_reason": result.get("done_reason", "unknown"),
             "answer_truncated": result.get("done_reason") == "length",
             "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
