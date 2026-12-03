@@ -1,9 +1,9 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field
-from app.core.config import load_config
 
 from app.api.auth import current_user
 from app.api.documents import document_http_error
+from app.core.request_journal import remember_ask_result
 from app.services.answers import answer_collection
 from app.services.documents import DocumentError
 
@@ -18,8 +18,10 @@ class QuestionRequest(BaseModel):
 
 
 @router.post("/ask")
-def ask(collection_id: str, body: QuestionRequest, user: dict = Depends(current_user)):
+def ask(collection_id: str, body: QuestionRequest, request: Request, user: dict = Depends(current_user)):
     try:
-        return answer_collection(user, collection_id, body.question, body.top_k)
+        result = answer_collection(user, collection_id, body.question, body.top_k)
     except DocumentError as error:
         raise document_http_error(error) from error
+    remember_ask_result(request.state, result)
+    return result

@@ -13,6 +13,7 @@ from app.api.documents import router as documents_router
 from app.api.indexing import router as indexing_router
 from app.api.search import router as search_router
 from app.api.answers import router as answers_router
+from app.core.request_journal import AskJournalMiddleware
 from app.services.embeddings import EMBEDDINGS
 from app.services.generation import HTTP_WORKER
 from app.services.parsing import PARSER
@@ -33,6 +34,8 @@ app = FastAPI(
     redoc_url=None,
     lifespan=lifespan,
 )
+
+app.add_middleware(AskJournalMiddleware)
 
 app.include_router(health_router)
 app.include_router(auth_router)
