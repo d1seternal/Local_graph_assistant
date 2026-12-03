@@ -16,7 +16,7 @@ max_response_bytes = 131072
 system_prompt_path = "config/prompts/answer.txt"
 
 [context]
-max_prompt_bytes = 3000
+max_prompt_bytes = 4000
 min_excerpt_bytes = 160
 
 [embeddings]
