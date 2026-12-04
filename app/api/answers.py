@@ -20,7 +20,10 @@ class QuestionRequest(BaseModel):
 @router.post("/ask")
 def ask(collection_id: str, body: QuestionRequest, request: Request, user: dict = Depends(current_user)):
     try:
-        result = answer_collection(user, collection_id, body.question, body.top_k)
+        result = answer_collection(
+            user, collection_id, body.question, body.top_k,
+            timings=getattr(request.state, "ask_timings", None),
+        )
     except DocumentError as error:
         raise document_http_error(error) from error
     remember_ask_result(request.state, result)

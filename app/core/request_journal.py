@@ -11,6 +11,7 @@ from starlette.datastructures import MutableHeaders, State
 from starlette.responses import PlainTextResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from app.core.ask_timings import AskTimings
 from app.core.config import PROJECT_ROOT
 
 
@@ -76,7 +77,10 @@ class AskJournalMiddleware:
             return
 
         request_id = uuid4().hex
-        scope.setdefault("state", {})["request_id"] = request_id
+        state = scope.setdefault("state", {})
+        state["request_id"] = request_id
+        timings = AskTimings()
+        state["ask_timings"] = timings
         started = time.perf_counter()
         status_code: int | None = None
         unexpected_error = False
@@ -98,7 +102,7 @@ class AskJournalMiddleware:
             raise
         finally:
             if status_code is not None:
-                metadata = scope.get("state", {}).get("ask_journal", {})
+                metadata = state.get("ask_journal", {})
                 if unexpected_error:
                     outcome = "internal_error"
                 elif status_code >= 400:
@@ -114,6 +118,7 @@ class AskJournalMiddleware:
                     "http_status": status_code,
                     "outcome": outcome,
                     "duration_ms": round((time.perf_counter() - started) * 1000, 3),
+                    **timings.log_fields(),
                     **metadata,
                 }
                 await run_in_threadpool(_append_event, event)

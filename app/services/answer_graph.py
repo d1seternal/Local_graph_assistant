@@ -5,6 +5,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 from langsmith import tracing_context
 
+from app.core.ask_timings import AskTimings, measure_stage
 from app.core.deadlines import Deadline, sqlite_budget
 from app.services import search
 from app.services.documents import DocumentError, require_collection_access
@@ -28,6 +29,7 @@ class AnswerContext:
     user: dict
     collection_id: str
     deadline: Deadline
+    timings: AskTimings | None = None
 
 
 def _retrieve(state: AnswerState, runtime: Runtime[AnswerContext]) -> dict:
@@ -36,11 +38,14 @@ def _retrieve(state: AnswerState, runtime: Runtime[AnswerContext]) -> dict:
     top_k = state["top_k"]
     if type(top_k) is int and 1 <= top_k < DURATION_SEARCH_TOP_K and is_duration_comparison(question):
         top_k = DURATION_SEARCH_TOP_K
-    retrieval = search.search_collection(
-        context.user, context.collection_id, question, top_k,
-        deadline=context.deadline, _lock_held=True,
-    )
-    context.deadline.check()
+    with measure_stage(context.timings, "search"):
+        retrieval = search.search_collection(
+            context.user, context.collection_id, question, top_k,
+            deadline=context.deadline, _lock_held=True,
+        )
+        if context.timings is not None:
+            context.timings.matches_count = len(retrieval["matches"])
+        context.deadline.check()
     return {"retrieval": retrieval}
 
 
@@ -70,10 +75,13 @@ def _check_context(state: AnswerState, runtime: Runtime[AnswerContext]) -> dict:
 
 def _generate(state: AnswerState, runtime: Runtime[AnswerContext]) -> dict:
     retrieval = state["retrieval"]
-    deadline = runtime.context.deadline
-    deadline.check()
-    reply = generate_answer(retrieval["query"], retrieval["matches"], deadline=deadline)
-    deadline.check()
+    context = runtime.context
+    context.deadline.check()
+    reply = generate_answer(
+        retrieval["query"], retrieval["matches"], deadline=context.deadline,
+        timings=context.timings,
+    )
+    context.deadline.check()
     return {"reply": reply}
 
 

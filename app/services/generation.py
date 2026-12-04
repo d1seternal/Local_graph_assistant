@@ -4,6 +4,7 @@ import socket
 from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, ProxyHandler, HTTPRedirectHandler, build_opener
+from app.core.ask_timings import AskTimings, measure_stage
 from app.core.config import PROJECT_ROOT, load_config
 from app.core.deadlines import Deadline
 from app.services.duration_comparison import calculate_comparison, fact_format, is_duration_comparison
@@ -167,13 +168,11 @@ _OLLAMA_UNCERTAIN = False
 
 
 def generation_state() -> dict:
-    """Состояние клиента; не выдаём его за измерение активности сервера Ollama."""
     return {"server_state": "unconfirmed_after_timeout" if _OLLAMA_UNCERTAIN else "available_for_request",
             "client": HTTP_WORKER.state()}
 
 
 def acknowledge_ollama_stopped(*, confirmed_stopped: bool = False) -> None:
-    """Локальная операция оператора после остановки/перезапуска Ollama; не HTTP API."""
     if not confirmed_stopped:
         raise ValueError("Сначала подтвердите завершение генерации на сервере Ollama.")
     global _OLLAMA_UNCERTAIN
@@ -196,24 +195,32 @@ def _post_ollama(payload: dict, *, deadline=None) -> dict:
         raise
 
 
-def generate_answer(question: str, matches: list[dict], *, deadline=None) -> dict:
+def generate_answer(
+    question: str, matches: list[dict], *, deadline=None, timings: AskTimings | None = None,
+) -> dict:
     deadline = deadline or Deadline.after(config["limits"]["request_deadline_seconds"])
     deadline.check()
     duration_comparison = is_duration_comparison(question)
-    messages, sources = _build_messages(
-        question, matches,
-        system_message=DURATION_FACTS_MESSAGE if duration_comparison else None,
-        balanced=duration_comparison,
-    )
-    deadline.check()
-    result = _post_ollama({
+    with measure_stage(timings, "context"):
+        messages, sources = _build_messages(
+            question, matches,
+            system_message=DURATION_FACTS_MESSAGE if duration_comparison else None,
+            balanced=duration_comparison,
+        )
+        if timings is not None:
+            timings.sources_count = len(sources)
+            timings.truncated_sources_count = sum(bool(source.get("truncated")) for source in sources)
+        deadline.check()
+    payload = {
         "model": MODEL, "messages": messages,
         "format": fact_format(sources) if duration_comparison else _answer_format(sources),
         "stream": generation_config["stream"], "keep_alive": generation_config["keep_alive"],
         "options": {"num_ctx": NUM_CTX, "num_predict": NUM_PREDICT,
                     "temperature": generation_config["temperature"]},
-    }, deadline=deadline)
-    deadline.check()
+    }
+    with measure_stage(timings, "ollama"):
+        result = _post_ollama(payload, deadline=deadline)
+        deadline.check()
     message = result.get("message")
     if result.get("done") is not True or not isinstance(message, dict):
         raise DocumentError(502, "Ollama не завершила формирование ответа.")
