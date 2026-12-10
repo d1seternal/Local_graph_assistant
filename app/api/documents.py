@@ -101,7 +101,7 @@ def list_documents(
                 """
                 SELECT
                     id, original_name, extension,
-                    size_bytes, status, created_at
+                    size_bytes, sha256, status, created_at
                 FROM documents
                 WHERE collection_id = ?
                 ORDER BY created_at DESC, id
