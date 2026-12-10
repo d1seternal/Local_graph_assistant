@@ -1,16 +1,9 @@
 import json
 import re
 
+from app.services.question_routing import classify_question
 
-_TIME = re.compile(
-    r"\b(?:срок\w*|длительност\w*|хран\w*|скольк\w*\s+времени|"
-    r"день|дня|дней|сут\w*|недел\w*|час\w*|минут\w*)\b", re.IGNORECASE,
-)
-_COMPARE = re.compile(
-    r"\b(?:разниц\w*|на\s*сколько|дольше|короче|больше|меньше|сравн\w*)\b", re.IGNORECASE,
-)
 _SHORTER = re.compile(r"\b(?:короче|меньше)\b", re.IGNORECASE)
-_COMPARE_EXCLUSION = re.compile(r"\b(?:дата|дату|какого числа|до какого числа)\b", re.IGNORECASE)
 _MEASURE = re.compile(
     r"(?<![\w.,+−-])(?P<value>[0-9]{1,6})\s+"
     r"(?:(?P<kind>календарн(?:ый|ых)|рабочи[йх])\s+)?"
@@ -35,8 +28,7 @@ _FORMS = {
 
 
 def is_duration_comparison(question: str) -> bool:
-    return bool(_TIME.search(question) and _COMPARE.search(question)
-                and not _COMPARE_EXCLUSION.search(question))
+    return classify_question(question).mode == "compare_durations"
 
 
 def fact_format(sources: list[dict]) -> dict:
@@ -120,11 +112,11 @@ def _facts_in_clause(clause: str) -> set[tuple[int, str | None]]:
 def _source_clauses(source: dict) -> list[str]:
     clauses = _CLAUSES.split(source["text"].casefold().replace("ё", "е"))
     if source.get("truncated"):
-        clauses.pop()
+        clauses.pop() 
     return [_clean(clause) for clause in clauses if clause.strip()]
 
 
-def _verified_fact(fact: dict, question: str, available: dict) -> tuple | None:
+def _verified_fact(fact: dict, question: str, available: dict, subjects: tuple[str, ...]) -> tuple | None:
     if not isinstance(fact, dict) or set(fact) != {"object", "value", "unit", "citation_id", "quote"}:
         return None
     name, value, unit, citation_id, quote = (fact[k] for k in ("object", "value", "unit", "citation_id", "quote"))
@@ -134,11 +126,13 @@ def _verified_fact(fact: dict, question: str, available: dict) -> tuple | None:
             or not isinstance(unit, str) or unit not in _FORMS or type(citation_id) is not int
             or citation_id not in available):
         return None
-    name = _object_in_question(question, name.strip())
+    proposed_name = name.strip()
+    name = _object_in_question(question, proposed_name)
+    if name is None and any(_mentions(proposed_name, subject) for subject in subjects):
+        name = proposed_name
     quote = _clean(quote)
     if name is None or not _mentions(quote, name) or (value, unit) not in _facts_in_clause(quote):
         return None
-    
     candidates = [
         (source, clause)
         for source in available.values()
@@ -159,14 +153,16 @@ def _duration(value: int, unit: str) -> str:
     return f"{value} {_FORMS[unit][form]}"
 
 
-def calculate_comparison(content: str, question: str, sources: list[dict]) -> tuple[str, list[dict]] | None:
+def calculate_comparison(
+    content: str, question: str, sources: list[dict], *, subjects: tuple[str, ...] = (),
+) -> tuple[str, list[dict]] | None:
     payload = json.loads(content)
     if not isinstance(payload, dict) or set(payload) != {"facts"} or not isinstance(payload["facts"], list):
         raise ValueError("Ожидался JSON со списком facts.")
     if len(payload["facts"]) != 2:
         return None
     available = {source["citation_id"]: source for source in sources}
-    checked = [_verified_fact(fact, question, available) for fact in payload["facts"]]
+    checked = [_verified_fact(fact, question, available, subjects) for fact in payload["facts"]]
     if any(fact is None for fact in checked):
         return None
     (name_a, a, unit, source_a, clause_a), (name_b, b, unit_b, source_b, clause_b) = checked
@@ -174,7 +170,14 @@ def calculate_comparison(content: str, question: str, sources: list[dict]) -> tu
             or _mentions(clause_a, name_b) or _mentions(clause_b, name_a)
             or not source_a.get("document_id") or source_a["document_id"] != source_b.get("document_id")):
         return None
-
+    if subjects:
+        if len(subjects) != 2:
+            return None
+        left, right = subjects
+        forward = _mentions(clause_a, left) and _mentions(clause_b, right)
+        backward = _mentions(clause_a, right) and _mentions(clause_b, left)
+        if forward == backward:
+            return None
     for name, value in ((name_a, a), (name_b, b)):
         if any(
             len(measures) == 1 and measures != {(value, unit)}

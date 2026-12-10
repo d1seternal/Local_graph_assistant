@@ -7,7 +7,8 @@ from urllib.request import Request, ProxyHandler, HTTPRedirectHandler, build_ope
 from app.core.ask_timings import AskTimings, measure_stage
 from app.core.config import PROJECT_ROOT, load_config
 from app.core.deadlines import Deadline
-from app.services.duration_comparison import calculate_comparison, fact_format, is_duration_comparison
+from app.services.duration_comparison import calculate_comparison, fact_format
+from app.services.question_routing import QuestionPlan, classify_question
 from app.services.process_worker import ProcessWorker
 
 from app.services.documents import DocumentError
@@ -197,10 +198,14 @@ def _post_ollama(payload: dict, *, deadline=None) -> dict:
 
 def generate_answer(
     question: str, matches: list[dict], *, deadline=None, timings: AskTimings | None = None,
+    plan: QuestionPlan | None = None,
 ) -> dict:
     deadline = deadline or Deadline.after(config["limits"]["request_deadline_seconds"])
     deadline.check()
-    duration_comparison = is_duration_comparison(question)
+    plan = plan if plan is not None else classify_question(question)
+    if plan.mode == "clarify":
+        raise ValueError("Для уточняющего маршрута генерация не предусмотрена.")
+    duration_comparison = plan.mode == "compare_durations"
     with measure_stage(timings, "context"):
         messages, sources = _build_messages(
             question, matches,
@@ -231,7 +236,7 @@ def generate_answer(
         if result.get("done_reason") == "length":
             raise DocumentError(502, "Модель не завершила извлечение сроков.")
         try:
-            calculated = calculate_comparison(content, question, sources)
+            calculated = calculate_comparison(content, question, sources, subjects=plan.subjects)
         except ValueError:
             raise DocumentError(502, "Модель вернула неверный формат извлечения сроков.") from None
         if calculated is None:

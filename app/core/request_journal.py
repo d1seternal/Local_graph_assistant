@@ -38,13 +38,16 @@ def remember_ask_result(state: State, result: dict) -> None:
     if status in ("answered", "insufficient_evidence"):
         metadata["answer_status"] = status
     reason = result.get("finish_reason")
-    if reason in ("no_context", "stop", "length", "unknown"):
+    if reason in ("no_context", "needs_clarification", "stop", "length", "unknown"):
         metadata["finish_reason"] = reason
     metadata["route_mode"] = (
-        "no_context" if reason == "no_context"
+        reason if reason in ("no_context", "needs_clarification")
         else "duration_comparison" if result.get("answer_method") == "duration_comparison"
         else "standard"
     )
+    route = result.get("question_route")
+    if route in ("standard", "compare_durations", "check_threshold", "clarify"):
+        metadata["question_route"] = route
     top_k = result.get("retrieval_top_k")
     if type(top_k) is int:
         metadata["retrieval_top_k"] = top_k

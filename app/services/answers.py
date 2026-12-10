@@ -20,10 +20,11 @@ def answer_collection(
         context = AnswerContext(user, collection_id, deadline, timings=timings)
         state = run_answer_graph(question, top_k, context)
         deadline.check()
-        retrieval = state["retrieval"]
-        return {"collection_id": collection_id, "question": retrieval["query"],
-                **state["reply"], "searched_chunks": retrieval["searched_chunks"],
-                "retrieval_top_k": retrieval["top_k"],
+        retrieval = state.get("retrieval", {})
+        return {"collection_id": collection_id, "question": retrieval.get("query", question.strip()),
+                **state["reply"], "question_route": state["plan"].mode,
+                "searched_chunks": retrieval.get("searched_chunks", 0),
+                "retrieval_top_k": retrieval.get("top_k", 0),
                 "duration_seconds": round(time.monotonic() - started, 3)}
     finally:
         indexing.INDEX_LOCK.release()
