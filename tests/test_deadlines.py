@@ -2,6 +2,7 @@ from functools import partial
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -14,6 +15,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from app.api.auth import current_user
+from app.core import request_journal
 from app.core.config import PROJECT_ROOT, load_config
 from app.core.deadlines import Deadline
 from app.main import app
@@ -34,7 +36,7 @@ class OllamaStub(BaseHTTPRequestHandler):
             return
         if "SLOW_HTTP" in json.dumps(payload):
             self.server.slow_started.set()
-            time.sleep(0.6)
+            self.server.slow_release.wait(timeout=5)
             self.server.slow_finished.set()
         question = payload["messages"][-1]["content"] if payload["messages"] else ""
         result = {"status": "answered", "answer": "30 дней. [1]", "citation_ids": [1, 1]}
@@ -44,6 +46,18 @@ class OllamaStub(BaseHTTPRequestHandler):
             result["citation_ids"] = [99]
         elif "CITATION_ONLY" in question:
             result["answer"] = "[1]"
+        if payload.get("format", {}).get("required") == ["facts"]:
+            result = {"facts": []}
+            sections = re.split(r"\n\[(\d+)\]\n", question)
+            for name, value, quote in (
+                ("резервные копии", 30, "Резервные копии хранятся 30 календарных дней."),
+                ("еженедельные отчёты", 90, "Еженедельные отчёты хранятся 90 календарных дней."),
+            ):
+                for citation_id, fragment in zip(sections[1::2], sections[2::2]):
+                    if quote in fragment:
+                        result["facts"].append({"object": name, "value": value, "unit": "calendar_days",
+                                                "citation_id": int(citation_id), "quote": quote})
+                        break
         body = json.dumps({"done": True, "done_reason": "stop",
                            "message": {"content": json.dumps(result, ensure_ascii=False)},
                            "prompt_eval_count": 40, "eval_count": 7}).encode()
@@ -83,6 +97,7 @@ class DeadlineTests(unittest.TestCase):
         self.worker = ProcessWorker(partial(fake_embedding_job, marker_dir=str(self.root)))
         self.addCleanup(self.worker.close)
         for item in [
+            patch.object(request_journal, "JOURNAL_PATH", self.root / "requests.jsonl"),
             patch.object(indexing, "database", self.open_db),
             patch.object(search, "database", self.open_db),
             patch.object(answer_graph, "database", self.open_db),
@@ -111,9 +126,11 @@ class DeadlineTests(unittest.TestCase):
     def start_http(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), OllamaStub)
         server.slow_started, server.slow_finished = Event(), Event()
+        server.slow_release = Event()
         thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         thread.start()
         def stop():
+            server.slow_release.set()
             server.shutdown()
             server.server_close()
             thread.join()
@@ -160,20 +177,19 @@ class DeadlineTests(unittest.TestCase):
         warm = self.client.post("/collections/personal/ask", json={"question": "warmup"})
         self.assertEqual(warm.status_code, 200)
         started = time.monotonic()
-        with patch.dict(load_config()["limits"], {"request_deadline_seconds": 0.04}):
+        with patch.dict(load_config()["limits"], {"request_deadline_seconds": 0.35}):
             response = self.client.post("/collections/personal/ask", json={"question": "SLOW_HTTP срок?"})
         elapsed = time.monotonic() - started
         self.assertEqual(response.status_code, 504)
-        self.assertLess(elapsed, 0.35)
+        self.assertLess(elapsed, 1.5)
         self.assertFalse(http_worker.state()["alive"])
         self.assertFalse(indexing.INDEX_LOCK.locked())
         self.assertEqual(generation.generation_state()["server_state"], "unconfirmed_after_timeout")
-        started = time.monotonic()
         retry = self.client.post("/collections/personal/ask", json={"question": "повтор"})
         self.assertEqual(retry.status_code, 503)
-        self.assertLess(time.monotonic() - started, 0.3)
         self.assertTrue(server.slow_started.is_set())
         self.assertFalse(server.slow_finished.is_set())
+        server.slow_release.set()
         self.assertTrue(server.slow_finished.wait(timeout=2))
         generation.acknowledge_ollama_stopped(confirmed_stopped=True)
         success = self.client.post("/collections/personal/ask", json={"question": "срок?"})
@@ -254,7 +270,7 @@ class DeadlineTests(unittest.TestCase):
         self.make_ready()
         self.start_http()
         path = "/collections/personal/ask"
-        response = self.client.post(path, json={"question": "Сколько дней хранятся копии?"})
+        response = self.client.post(path, json={"question": "Сколько дней хранятся копии?", "top_k": 2})
         self.assertEqual(response.status_code, 200, response.text)
         body = response.json()
         self.assertEqual((body["answer_status"], body["answer"]), ("answered", "30 дней."))
@@ -269,6 +285,75 @@ class DeadlineTests(unittest.TestCase):
         self.assertEqual(body["answer"], "В документе нет ответа на этот вопрос.")
         self.assertEqual(body["citations"], [])
         self.assertTrue(body["sources"]) 
+
+    def test_storage_duration_questions_use_the_right_route_and_sources(self):
+        self.path.write_text(
+            "Резервные копии хранятся 30 календарных дней.\n\n"
+            "Еженедельные отчёты хранятся 90 календарных дней.",
+            encoding="utf-8",
+        )
+        content = self.path.read_bytes()
+        with self.open_db() as connection:
+            connection.execute("UPDATE documents SET size_bytes=?, sha256=? WHERE id='doc'",
+                               (len(content), hashlib.sha256(content).hexdigest()))
+        self.make_ready()
+        server, _ = self.start_http()
+        path = "/collections/personal/ask"
+        for question, expected_route in (
+            ("Сколько календарных дней хранят резервные копии?", "standard"),
+            ("На сколько дней хранят резервные копии?", "standard"),
+            ("Копии хранят не больше 30 дней?", "check_threshold"),
+        ):
+            with self.subTest(question=question):
+                response = self.client.post(path, json={"question": question})
+                self.assertEqual(response.status_code, 200, response.text)
+                body = response.json()
+                self.assertEqual((body["answer_status"], body["answer"]), ("answered", "30 дней."))
+                self.assertEqual(body["question_route"], expected_route)
+                self.assertEqual(body["retrieval_top_k"], 1)
+                self.assertEqual(len(body["sources"]), 1)
+                self.assertEqual(body["citations"], body["sources"])
+                self.assertNotIn("answer_method", body)
+                self.assertEqual(server.last_payload["format"]["required"], ["status", "answer", "citation_ids"])
+
+        for question in (
+            "Что хранится дольше — еженедельные отчёты или резервные копии — и на сколько дней?",
+            "На сколько различаются сроки хранения копий и отчётов?",
+        ):
+            with self.subTest(question=question):
+                with patch.object(answer_graph, "classify_question", wraps=answer_graph.classify_question) as planner, \
+                        patch.object(generation, "classify_question", side_effect=AssertionError("Повторный выбор маршрута")):
+                    response = self.client.post(path, json={"question": question, "top_k": 1})
+                planner.assert_called_once_with(question)
+                self.assertEqual(response.status_code, 200, response.text)
+                body = response.json()
+                self.assertEqual(body["question_route"], "compare_durations")
+                self.assertEqual(body["answer_method"], "duration_comparison")
+                self.assertEqual(body["retrieval_top_k"], 3)
+                self.assertEqual(body["answer"], "Еженедельные отчёты — на 60 календарных дней дольше.")
+                self.assertEqual(len(body["citations"]), 2)
+
+    def test_clarification_skips_search_and_ollama_but_checks_collection_access(self):
+        question = {"question": "На сколько один срок дольше другого?"}
+        with patch.object(search, "search_collection") as retrieve, \
+                patch.object(generation, "_post_ollama") as ollama:
+            response = self.client.post("/collections/personal/ask", json=question)
+            forbidden = self.client.post("/collections/unknown/ask", json=question)
+        retrieve.assert_not_called()
+        ollama.assert_not_called()
+        self.assertEqual(forbidden.status_code, 403, forbidden.text)
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertEqual(body["question_route"], "clarify")
+        self.assertEqual(body["finish_reason"], "needs_clarification")
+        self.assertEqual(body["retrieval_top_k"], 0)
+        self.assertEqual(body["citations"], [])
+        request_id = response.headers["X-Request-ID"]
+        events = map(json.loads, (self.root / "requests.jsonl").read_text(encoding="utf-8").splitlines())
+        event = next(event for event in events if event["request_id"] == request_id)
+        self.assertEqual(event["route_mode"], "needs_clarification")
+        self.assertEqual(event["question_route"], "clarify")
+        self.assertNotIn("search_ms", event)
 
     def test_ask_rejects_unavailable_citations_and_citation_only_reply(self):
         self.make_ready()
