@@ -1,0 +1,28 @@
+---
+config:
+  flowchart:
+    curve: linear
+---
+graph TD;
+	__start__([<p>__start__</p>]):::first
+	plan_question(plan_question)
+	retrieve(retrieve)
+	check_before(check_before)
+	generate(generate)
+	check_after(check_after)
+	no_context(no_context)
+	clarify(clarify)
+	__end__([<p>__end__</p>]):::last
+	__start__ --> plan_question;
+	check_before --> generate;
+	generate --> check_after;
+	plan_question -.-> clarify;
+	plan_question -.-> retrieve;
+	retrieve -.-> check_before;
+	retrieve -.-> no_context;
+	check_after --> __end__;
+	clarify --> __end__;
+	no_context --> __end__;
+	classDef default fill:#f2f0ff,line-height:1.2
+	classDef first fill-opacity:0
+	classDef last fill:#bfb6fc
