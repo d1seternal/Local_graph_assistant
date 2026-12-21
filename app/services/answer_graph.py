@@ -12,7 +12,7 @@ from app.services.documents import DocumentError, require_collection_access
 from app.services.generation import generate_answer
 from app.services.question_routing import QuestionPlan, classify_question
 from app.storage.database import database
-
+from app.services.duration_comparison import threshold_clarification
 
 DURATION_SEARCH_TOP_K = 3
 
@@ -38,7 +38,8 @@ def _plan_question(state: AnswerState) -> dict:
 
 
 def _route_after_plan(state: AnswerState) -> Literal["retrieve", "clarify"]:
-    return "clarify" if state["plan"].mode == "clarify" else "retrieve"
+    plan = state["plan"]
+    return "clarify" if plan.mode == "clarify" or threshold_clarification(plan) else "retrieve"
 
 
 def _retrieve(state: AnswerState, runtime: Runtime[AnswerContext]) -> dict:
@@ -112,7 +113,8 @@ def _clarify(state: AnswerState, runtime: Runtime[AnswerContext]) -> dict:
     with database() as connection, sqlite_budget(connection, context.deadline):
         require_collection_access(connection, context.user, context.collection_id, "read")
     return {"reply": {
-        "answer": "Уточните два объекта, сроки которых нужно сравнить.",
+        "answer": (threshold_clarification(state["plan"])
+                   or "Уточните два объекта, сроки которых нужно сравнить."),
         "answer_status": "insufficient_evidence",
         "sources": [],
         "citations": [],
@@ -120,7 +122,6 @@ def _clarify(state: AnswerState, runtime: Runtime[AnswerContext]) -> dict:
         "finish_reason": "needs_clarification",
         "answer_truncated": False,
     }}
-
 
 def _build_graph():
     builder = StateGraph(AnswerState, context_schema=AnswerContext)

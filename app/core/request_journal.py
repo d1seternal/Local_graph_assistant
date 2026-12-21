@@ -31,20 +31,26 @@ _HTTP_OUTCOMES = {
     504: "timeout",
 }
 
-
 def remember_ask_result(state: State, result: dict) -> None:
     metadata = {}
     status = result.get("answer_status")
     if status in ("answered", "insufficient_evidence"):
         metadata["answer_status"] = status
+
     reason = result.get("finish_reason")
-    if reason in ("no_context", "needs_clarification", "stop", "length", "unknown"):
+    if reason in (
+        "no_context", "needs_clarification", "stop", "length", "unknown",
+        "threshold_checked", "threshold_unverified",
+    ):
         metadata["finish_reason"] = reason
+
     metadata["route_mode"] = (
         reason if reason in ("no_context", "needs_clarification")
         else "duration_comparison" if result.get("answer_method") == "duration_comparison"
+        else "threshold_check" if result.get("answer_method") == "threshold_check"
         else "standard"
     )
+
     route = result.get("question_route")
     if route in ("standard", "compare_durations", "check_threshold", "clarify"):
         metadata["question_route"] = route

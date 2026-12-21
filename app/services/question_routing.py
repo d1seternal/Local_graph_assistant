@@ -6,13 +6,11 @@ from typing import Literal
 Mode = Literal["standard", "compare_durations", "check_threshold", "clarify"]
 Operator = Literal["lt", "le", "gt", "ge"]
 
-
 @dataclass(frozen=True)
 class Threshold:
     operator: Operator
     value: int
-    unit: str
-
+    unit: str | None
 
 @dataclass(frozen=True)
 class QuestionPlan:
@@ -22,11 +20,15 @@ class QuestionPlan:
 
 
 _UNITS = r"д(?:ень|ня|ней)|сут(?:ки|ок)|недел\w*|час\w*|минут\w*"
+
 _TIME = re.compile(
     rf"\b(?:срок\w*|длительност\w*|хран\w*|времен\w*|{_UNITS})\b", re.IGNORECASE,
 )
+
 _DATE = re.compile(r"\b(?:дата|дату|какого числа|до какого числа)\b", re.IGNORECASE)
+
 _COMPARATIVE = r"дольше|короче|больше|меньше"
+
 _COMPARE = re.compile(
     rf"\b(?:{_COMPARATIVE}|сравн\w*|разниц\w*|различа\w*|отлича\w*)\b",
     re.IGNORECASE,
@@ -35,11 +37,14 @@ _INFIX_COMPARISON = re.compile(
     rf"\b(?:{_COMPARATIVE})\b(?=\s+(?:срок(?:а|ов)?|длительност(?:ь|и|ей)|врем(?:я|ени))\b)",
     re.IGNORECASE,
 )
+
 _THRESHOLD = re.compile(
     rf"\b(?P<negated>не\s+)?(?P<operator>больше|более|дольше|меньше|менее|короче)"
-    rf"\s+(?P<value>[0-9]{{1,6}})\s+(?P<unit>(?:(?:календарн\w*|рабоч\w*)\s+)?(?:{_UNITS}))\b",
+    rf"\s+(?P<value>[0-9]{{1,6}})\b(?:\s+(?P<unit>(?:(?:календарн\w*|рабоч\w*)\s+)?"
+    rf"(?:{_UNITS}|месяц\w*|год\w*|лет))\b|(?=\s*[?.!]*$))",
     re.IGNORECASE,
 )
+
 _INTRO = re.compile(
     rf"^(?:(?:на\s*сколько|во\s+сколько|как\s+долго)\b|(?:что|сколько|чем|"
     rf"как(?:ой|ая|ое|ие|ова|ов|ово|овы)|ли|для|у|между|укаж\w*|срок\w*|"
@@ -52,7 +57,12 @@ _COMPARATIVE_TAIL = re.compile(
     r"\s+(?:(?:хранится|хранятся|хранят|длится|длятся)\s+)?"
     rf"(?:{_COMPARATIVE})$", re.IGNORECASE,
 )
-_PREDICATE_TAIL = re.compile(r"\s+(?:хранится|хранятся|хранят|длится|длятся)$", re.IGNORECASE)
+
+_PREDICATE_TAIL = re.compile(
+    r"\s+(?:хранится|хранятся|хранят|длится|длятся|составляет|составляют)$",
+    re.IGNORECASE,
+)
+
 _FOLLOW_UP = re.compile(
     r"(?:\s+|[,:;—–]\s*)(?:и\s+)?(?:на\s*сколько|укаж\w*\s+разницу)\b.*$",
     re.IGNORECASE,
@@ -113,7 +123,8 @@ def classify_question(question: str) -> QuestionPlan:
             operator = "ge" if bound["negated"] else "lt"
         prefix = question[:bound.start()].strip(_SUBJECT_EDGES)
         target = _subject(_PREDICATE_TAIL.sub("", prefix))
-        threshold = Threshold(operator, int(bound["value"]), _key(bound["unit"]))
+        unit = _key(bound["unit"]) if bound["unit"] else None
+        threshold = Threshold(operator, int(bound["value"]), unit)
         return QuestionPlan("check_threshold", (target,) if target else (), threshold)
 
     if not _COMPARE.search(question):

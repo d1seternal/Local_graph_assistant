@@ -1,7 +1,8 @@
 import json
 import re
+import operator
 
-from app.services.question_routing import classify_question
+from app.services.question_routing import QuestionPlan, Threshold, classify_question
 
 _SHORTER = re.compile(r"\b(?:короче|меньше)\b", re.IGNORECASE)
 _MEASURE = re.compile(
@@ -25,6 +26,27 @@ _FORMS = {
     "hours": ("час", "часа", "часов"),
     "minutes": ("минуту", "минуты", "минут"),
 }
+
+_THRESHOLD_OPERATORS = {
+    "lt": operator.lt,
+    "le": operator.le,
+    "gt": operator.gt,
+    "ge": operator.ge,
+}
+_STORAGE_QUESTION = re.compile(r"\bхран\w*\b")
+_STORAGE_ASSERTION = (
+    r"\b(?:хранятся|хранят|хранится|хранить)(?:\s+в\s+течение)?(?:\s+ровно)?\s*[:—–-]?\s*$|"
+    r"\bсрок\s+хранения\b.+(?:\bсоставля(?:ет|ют)\b|[:—–-])\s*$"
+)
+_STORAGE_PREFIX = re.compile(_STORAGE_ASSERTION)
+_DURATION_PREFIX = re.compile(
+    _STORAGE_ASSERTION + r"|\b(?:длится|длятся|занимает|занимают|составляет|составляют)"
+    r"(?:\s+ровно)?\s*[:—–-]?\s*$|\b(?:срок|длительность|время)\b.+[:—–-]\s*$"
+)
+_UNKNOWN_MEASURE = re.compile(
+    r"(?<![\w.,+−-])[0-9]{1,6}(?:\s+(?:месяц\w*|год\w*|лет))?\s*$"
+)
+_OPEN_ENDED = re.compile(r"^\s*(?:или\b|либо\b|и\s+(?:более|менее)\b|[+—–-])")
 
 
 def is_duration_comparison(question: str) -> bool:
@@ -152,6 +174,91 @@ def _duration(value: int, unit: str) -> str:
     form = (0 if last == 1 else 1 if 2 <= last <= 4 else 2) if value % 100 not in range(11, 15) else 2
     return f"{value} {_FORMS[unit][form]}"
 
+
+def _threshold_unit(threshold: Threshold | None) -> str | None:
+    if threshold is None or threshold.unit is None:
+        return None
+    hit = _MEASURE.fullmatch(f"{threshold.value} {threshold.unit}")
+    return _unit(hit) if hit else None
+
+
+def threshold_clarification(plan: QuestionPlan) -> str | None:
+    if plan.mode != "check_threshold":
+        return None
+    if len(plan.subjects) != 1:
+        return "Уточните, срок какого объекта нужно проверить."
+    if _threshold_unit(plan.threshold) is None:
+        return "Уточните единицу порога: например, календарные дни, рабочие дни, недели или часы."
+    return None
+
+
+def check_threshold(
+    question: str, plan: QuestionPlan, sources: list[dict],
+) -> tuple[str, str, list[dict]]:
+    if clarification := threshold_clarification(plan):
+        return "needs_clarification", clarification, []
+
+    target, = plan.subjects
+    threshold = plan.threshold
+    assert threshold is not None
+    expected_unit = _threshold_unit(threshold)
+    prefix_pattern = (
+        _STORAGE_PREFIX if _STORAGE_QUESTION.search(_clean(question))
+        else _DURATION_PREFIX
+    )
+    found = {}
+    unclear_unit = False
+
+    def target_duration(prefix: str) -> bool:
+        return bool(prefix_pattern.search(prefix) and _mentions(prefix, target))
+
+    for source in sources:
+        for clause in _source_clauses(source):
+            hits = list(_MEASURE.finditer(clause))
+            if not hits:
+                if (bare := _UNKNOWN_MEASURE.search(clause)) and target_duration(clause[:bare.start()]):
+                    unclear_unit = True
+                continue
+            if len(hits) != 1:
+                continue
+            hit, = hits
+            if not target_duration(clause[:hit.start()]) or _OPEN_ENDED.match(clause[hit.end():]):
+                continue
+            value, unit = next(iter(_facts_in_clause(clause)))
+            if unit is not None:
+                found.setdefault((value, unit), source)
+            elif _unit(hit) is None:
+                unclear_unit = True
+
+    if len(found) > 1:
+        return (
+            "threshold_unverified",
+            "В доступных фрагментах указаны разные сроки. Однозначно сравнить их с порогом нельзя.",
+            [],
+        )
+    if unclear_unit:
+        return (
+            "needs_clarification",
+            "В источнике неясна единица срока. Уточните, в каких единицах его сравнивать.",
+            [],
+        )
+    if not found:
+        return "threshold_unverified", "В доступных фрагментах не удалось подтвердить точный срок.", []
+
+    ((value, unit), source), = found.items()
+    
+    if unit != expected_unit and (expected_unit, unit) != ("days", "calendar_days"):
+        return "needs_clarification", (
+            f"В документе указан срок {_duration(value, unit)}. "
+            "Уточните порог в той же единице, чтобы сравнить значения."
+        ), []
+
+    yes = _THRESHOLD_OPERATORS[threshold.operator](value, threshold.value)
+    return (
+        "threshold_checked",
+        f"{'Да' if yes else 'Нет'}. По документу срок составляет {_duration(value, unit)}.",
+        [source],
+    )
 
 def calculate_comparison(
     content: str, question: str, sources: list[dict], *, subjects: tuple[str, ...] = (),

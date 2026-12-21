@@ -7,7 +7,7 @@ from urllib.request import Request, ProxyHandler, HTTPRedirectHandler, build_ope
 from app.core.ask_timings import AskTimings, measure_stage
 from app.core.config import PROJECT_ROOT, load_config
 from app.core.deadlines import Deadline
-from app.services.duration_comparison import calculate_comparison, fact_format
+from app.services.duration_comparison import calculate_comparison, check_threshold, fact_format
 from app.services.question_routing import QuestionPlan, classify_question
 from app.services.process_worker import ProcessWorker
 
@@ -216,6 +216,20 @@ def generate_answer(
             timings.sources_count = len(sources)
             timings.truncated_sources_count = sum(bool(source.get("truncated")) for source in sources)
         deadline.check()
+        if plan.mode == "check_threshold":
+            reason, answer, citations = check_threshold(question, plan, sources)
+            deadline.check()
+            return {
+                "answer": answer,
+                "answer_status": "answered" if reason == "threshold_checked" else "insufficient_evidence",
+                "answer_method": "threshold_check",
+                "model": None,
+                "sources": sources,
+                "citations": citations,
+                "finish_reason": reason,
+                "answer_truncated": False,
+                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            }
     payload = {
         "model": MODEL, "messages": messages,
         "format": fact_format(sources) if duration_comparison else _answer_format(sources),
